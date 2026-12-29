@@ -27,6 +27,12 @@ target_link_libraries(aq_test gc)
 
 enable_testing()
 
+add_executable(aq_gen_test test/generational.c)
+target_link_libraries(aq_gen_test gc)
+foreach(kib 16 64 256 1024 4096 16384 65536)
+  add_test(NAME Generational-heap-${kib}KiB COMMAND aq_gen_test ${kib})
+endforeach()
+
 macro(do_test gc gcname)
   file(STRINGS test/test.txt texts)
   foreach(text IN ITEMS ${texts})

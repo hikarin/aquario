@@ -81,13 +81,13 @@ static int tenured_size = 0;
 static int tenured_heap_size = 0;
 static int tenured_tbl_size = 0;
 
-#define IS_ALLOCATABLE_NERSARY(size) (nersary_top + sizeof(generational_gc_header) + (size) < from_space + nersary_heap_size)
+#define NERSARY_AVAILABLE ((size_t)(from_space + nersary_heap_size - nersary_top))
 #define GET_OBJECT_SIZE(obj) (((generational_gc_header *)(obj)-1)->obj_size)
 
 #define FORWARDING(obj) (((generational_gc_header *)(obj)-1)->forwarding)
 
 #define IS_COPIED(obj) (FORWARDING(obj) != (obj))
-#define IS_ALLOCATABLE_TENURED() (tenured_top + nersary_heap_size < tenured_space + tenured_heap_size)
+#define IS_ALLOCATABLE_TENURED() (tenured_space + tenured_heap_size - tenured_top > nersary_heap_size)
 
 #define MARK_STACK_SIZE 1000
 static int mark_stack_top;
@@ -102,36 +102,49 @@ static void slide();
 static void mark();
 static void compact();
 
+// Cell tags use the low two bits. Headers and cells also contain pointers,
+// so every semispace, promotion destination and object stride must be aligned.
+static size_t align_size(size_t size)
+{
+  return (size + sizeof(Cell) - 1) / sizeof(Cell) * sizeof(Cell);
+}
+
+// One mark bit per byte of object space. Reserve whole bitmap words.
+static int mark_table_bytes(int bytes)
+{
+  return (int)align_size(((bytes + BIT_WIDTH - 1) / BIT_WIDTH) * sizeof(int));
+}
+
 //Initialization.
 void gc_init_generational(aq_gc_info *gc_info)
 {
-  int size_int = sizeof(int);
-  int rest_size = get_heap_size();
-  int byte_count = BIT_WIDTH / size_int;
-
-  //remembered set.
   int remembered_set_size = sizeof(Cell) * REMEMBERED_SET_SIZE;
+  int rest_size = get_heap_size() - remembered_set_size;
+  if (rest_size < NERSARY_SIZE_RATIO * (int)(2 * sizeof(Cell)))
+  {
+    heap_exhausted_error();
+  }
   remembered_set = (Cell *)aq_heap;
-  rest_size -= remembered_set_size;
+  remembered_set_top = 0;
 
-  //nersary space.
+  // Both semispaces share one mark table. Leave padding inside the budget.
   nersary_size = rest_size / NERSARY_SIZE_RATIO;
-  nersary_tbl_size = (nersary_size / 2) / byte_count;
-  nersary_tbl_size = (((nersary_tbl_size + size_int - 1) / size_int) * size_int);
+  nersary_tbl_size = mark_table_bytes(nersary_size / 2);
   nersary_heap_size = (nersary_size - nersary_tbl_size) / 2;
+  nersary_heap_size -= nersary_heap_size % sizeof(Cell);
   from_space = aq_heap + remembered_set_size;
   to_space = from_space + nersary_heap_size;
   nersary_top = from_space;
-
   nersary_mark_tbl = (int *)(to_space + nersary_heap_size);
-  rest_size -= nersary_size;
 
-  //tenured space.
-  tenured_size = rest_size;
-  tenured_tbl_size = tenured_size / (byte_count + 1);
-  tenured_tbl_size = (((tenured_tbl_size + size_int - 1) / size_int) * size_int);
-  tenured_heap_size = tenured_size - tenured_tbl_size;
   tenured_space = (char *)nersary_mark_tbl + nersary_tbl_size;
+  tenured_size = get_heap_size() - (int)(tenured_space - aq_heap);
+  // Each bitmap word covers BIT_WIDTH bytes of the tenured space.
+  int bytes_per_word = BIT_WIDTH + sizeof(int);
+  int words = 1 + (tenured_size - 1) / bytes_per_word;
+  tenured_tbl_size = (int)align_size(words * sizeof(int));
+  tenured_heap_size = tenured_size - tenured_tbl_size;
+  tenured_heap_size -= tenured_heap_size % sizeof(Cell);
   tenured_top = tenured_space;
   tenured_mark_tbl = (int *)(tenured_space + tenured_heap_size);
 
@@ -149,21 +162,25 @@ void gc_init_generational(aq_gc_info *gc_info)
 //Allocation.
 void *gc_malloc_generational(size_t size)
 {
-  if (g_GC_stress || !IS_ALLOCATABLE_NERSARY(size))
+  if (size > (size_t)nersary_heap_size)
+  {
+    heap_exhausted_error();
+  }
+  size_t allocate_size = align_size(sizeof(generational_gc_header) + size);
+  if (g_GC_stress || allocate_size > NERSARY_AVAILABLE)
   {
     gc_start();
-    if (!IS_ALLOCATABLE_NERSARY(size))
+    if (allocate_size > NERSARY_AVAILABLE)
     {
       heap_exhausted_error();
     }
   }
   generational_gc_header *new_header = (generational_gc_header *)nersary_top;
   Cell ret = (Cell)(new_header + 1);
-  int allocate_size = (size + sizeof(generational_gc_header) + 3) / 4 * 4;
   OBJ_FLAGS(ret) = 0;
   nersary_top += allocate_size;
   FORWARDING(ret) = ret;
-  new_header->obj_size = allocate_size;
+  new_header->obj_size = (int)allocate_size;
   return ret;
 }
 
@@ -273,7 +290,7 @@ inline void add_remembered_set(Cell obj)
 
 void gc_write_barrier_generational(Cell obj, Cell *cellp, Cell newcell)
 {
-  if (IS_TENURED(obj) && IS_NERSARY(newcell) && !IS_REMEMBERED(obj))
+  if (CELL_P(newcell) && IS_TENURED(obj) && IS_NERSARY(newcell) && !IS_REMEMBERED(obj))
   {
     add_remembered_set(obj);
   }
@@ -356,7 +373,7 @@ void move_object(Cell obj)
   generational_gc_header *new_header = (generational_gc_header *)FORWARDING(obj) - 1;
   generational_gc_header *old_header = (generational_gc_header *)obj - 1;
 
-  memcpy(new_header, old_header, size);
+  memmove(new_header, old_header, size);
   Cell new_cell = (Cell)(((generational_gc_header *)new_header) + 1);
 
   FORWARDING(new_cell) = new_cell;
@@ -457,8 +474,8 @@ void slide()
   tenured_top = tenured_new_top;
 
   //clear mark bit in young objects.
-  memset(nersary_mark_tbl, 0, sizeof(int) * nersary_tbl_size);
-  memset(tenured_mark_tbl, 0, sizeof(int) * tenured_tbl_size);
+  memset(nersary_mark_tbl, 0, nersary_tbl_size);
+  memset(tenured_mark_tbl, 0, tenured_tbl_size);
 }
 
 //Start Garbage Collection.
