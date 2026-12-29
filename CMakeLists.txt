@@ -50,3 +50,9 @@ do_test(mc MarkCompact)
 do_test(ms MarkSweep)
 do_test(ref ReferenceCounting)
 do_test(zct RC-ZCT)
+
+# Force repeated ZCT collections while a list remains reachable from the environment.
+add_test(NAME RC-ZCT-repeated-collections
+  COMMAND aq_test -GC zct
+    "(define make (lambda (n) (if (< n 1) nil (cons n (make (- n 1)))))) (define keep (make 8)) (define run (lambda (n) (if (< n 1) (car (make 8)) (+ (run (- n 1)) (run (- n 1)))))) (+ (run 12) (car (cdr keep)))"
+    "makekeeprun32775")
